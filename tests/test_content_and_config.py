@@ -81,11 +81,13 @@ def test_workflows_publish_nothing_but_the_built_site():
                     assert uses.startswith("actions/upload-pages-artifact"), (path, uses)
 
 
-def test_preview_workflow_is_manual_only_and_never_touches_the_live_site():
+def test_preview_workflow_is_manual_or_after_queue_only_and_never_touches_the_live_site():
     # The preview (owner request 2026-10-29) must not run on push or schedule, and must not use GitHub Pages.
+    # Since 2026-12-26 it also runs after a successful queue run (workflow_run), so new pages show (PR 177).
     wf = workflow("preview.yml")
     triggers = wf.get("on", wf.get(True))
-    assert set(triggers) == {"workflow_dispatch"}
+    assert set(triggers) == {"workflow_dispatch", "workflow_run"}
+    assert triggers["workflow_run"]["workflows"] == ["Consolidate queue (auto)"]
     text = open(os.path.join(ROOT, ".github", "workflows", "preview.yml"), encoding="utf-8").read()
     assert "deploy-pages" not in text and "upload-pages-artifact" not in text
     assert "preview_noindex.py" in text and "wrangler" in text

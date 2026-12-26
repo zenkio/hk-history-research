@@ -326,3 +326,14 @@ def test_cuhk_repository_oai_endpoint_is_optional_metadata_probe():
     assert spec["format"] == "xml"
     assert spec["shape"] == "OAI-PMH"
     assert spec["required"] is False
+
+
+def test_pr_runs_tolerate_upstream_5xx_but_not_contract_breaks(monkeypatch):
+    # Failed PR checks 2026-12-26 (research #176, #177): TNA Discovery answered 503 and blocked unrelated PRs.
+    monkeypatch.setattr(probe, "PROBES", [{"name": "required", "required": True}])
+    monkeypatch.setattr(probe, "probe", lambda item, timeout=15: (False, "HTTPError: HTTP Error 503: Service Temporarily Unavailable"))
+    assert probe.main(["--strict"]) == 1
+    assert probe.main(["--strict", "--tolerate-upstream-outage"]) == 0
+    for detail in ("HTTP 404", "unexpected JSON response shape", "URLError: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED]>"):
+        monkeypatch.setattr(probe, "probe", lambda item, timeout=15, d=detail: (False, d))
+        assert probe.main(["--strict", "--tolerate-upstream-outage"]) == 1

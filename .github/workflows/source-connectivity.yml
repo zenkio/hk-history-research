@@ -19,4 +19,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: Probe public source endpoints
-        run: python3 scripts/check_source_connectivity.py --strict
+        # PR runs tolerate a source that is down (HTTP 5xx) so a third-party outage cannot block
+        # unrelated merges; scheduled and manual runs stay fully strict.
+        run: python3 scripts/check_source_connectivity.py --strict ${{ github.event_name == 'pull_request' && '--tolerate-upstream-outage' || '' }}

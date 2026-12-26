@@ -109,3 +109,23 @@ jobs:
           if git diff --cached --quiet; then echo "nothing was written"; exit 0; fi
           git commit -m "auto: consolidate queue"
           git push origin auto/consolidate-queue
+
+      # AI-draft pages may reach main of the private data repository (owner, 2026-10-29): main is not published
+      # (live site shows the maintenance page; preview is behind Access). Only when main merges cleanly and the
+      # publication gate passes; otherwise the branch stays as it is and the log says why.
+      - name: Merge the queue branch into main when the gate passes
+        if: always()
+        working-directory: data
+        run: |
+          set -uo pipefail
+          git fetch origin main
+          if ! git merge --no-edit origin/main; then
+            git merge --abort || true
+            echo "::warning::queue branch does not merge cleanly into main; left on auto/consolidate-queue"
+            exit 0
+          fi
+          if ! python3 scripts/publication_gate.py; then
+            echo "::warning::publication gate failed; not merged into main"
+            exit 0
+          fi
+          git push origin HEAD:main || echo "::warning::push to main refused or raced; try next run"

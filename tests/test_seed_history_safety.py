@@ -143,3 +143,38 @@ def test_failed_atomic_page_write_preserves_previous_page(tmp_path, monkeypatch)
         raise AssertionError("simulated write failure should propagate")
 
     assert page.read_text(encoding="utf-8") == "previous complete page\n"
+
+
+def test_run_that_drafts_nothing_for_lack_of_budget_is_a_failure(monkeypatch):
+    """Daily runs stayed green while 'No budget left for role draft' drafted nothing (2026-11-18 to 2026-12-26)."""
+    plan = {"eras": {}, "events": [], "entities": {}}
+    class Pool:
+        state = {"resolved": {}}
+        def summary(self):
+            return "nothing used yet"
+    class Done:
+        name = "w"
+        def join(self, timeout=None): pass
+        def is_alive(self): return False
+    monkeypatch.setattr(seed, "ModelPool", Pool)
+    monkeypatch.setattr(seed, "load_plan", lambda: plan)
+    monkeypatch.setattr(seed, "save_plan", lambda p: None)
+    monkeypatch.setattr(seed, "verify_pages", lambda *a: 0)
+    monkeypatch.setattr(seed, "start_worker", lambda name, *a, **k: Done())
+    monkeypatch.setattr(seed, "next_task", lambda p: ("draft", {"title": "x", "era": seed.ERAS[0][0], "date": "1900", "year": 1900, "summary": "s"}))
+    def boom(*a, **k):
+        raise seed.QuotaExhausted("No budget left for role 'draft'. nothing used yet")
+    monkeypatch.setattr(seed, "write_event_page", boom)
+    Pool.generate_json = lambda self, *a, **k: boom()
+    failures = []
+
+    seed.run(max_calls=5, minutes=1, failures=failures)
+
+    assert any("BUDGET_EXHAUSTED" in f["error"] for f in failures)
+
+
+def test_draft_role_has_a_non_google_model():
+    import json
+    cfg = json.load(open(Path(__file__).resolve().parent.parent / "scripts" / "models.json", encoding="utf-8"))
+    providers = {m["display"]: m.get("provider", "google") for m in cfg["models"]}
+    assert any(providers[k] == "openrouter" for k in cfg["routing"]["draft"])

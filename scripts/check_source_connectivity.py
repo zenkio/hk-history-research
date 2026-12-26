@@ -281,10 +281,18 @@ def probe(probe_spec, timeout=15):
         return False, f"{type(exc).__name__}: {str(exc)[:160]}"
 
 
+def is_upstream_outage(detail):
+    """True when the source answered HTTP 5xx: the service is down, its contract did not change."""
+    return bool(re.match(r"HTTPError: HTTP Error 5\d\d\b", detail or "")) or bool(re.match(r"HTTP 5\d\d\b", detail or ""))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--strict", action="store_true", help="exit non-zero if any required probe fails")
     parser.add_argument("--timeout", type=int, default=15)
+    parser.add_argument("--tolerate-upstream-outage", action="store_true",
+                        help="report a required probe that gets HTTP 5xx as UNAVAILABLE (warning) instead of failing; "
+                             "4xx, wrong shape and other errors still fail")
     args = parser.parse_args(argv)
     required_total = sum(1 for item in PROBES if item.get("required", True))
     required_failures = optional_failures = required_passes = optional_passes = 0
@@ -300,11 +308,15 @@ def main(argv=None):
         last_host = host
         ok, detail = probe(item, timeout=args.timeout)
         required = item.get("required", True)
-        status = "PASS" if ok else ("FAIL" if required else "WARN")
+        outage = (not ok and required and args.tolerate_upstream_outage and is_upstream_outage(detail))
+        status = "PASS" if ok else ("WARN" if outage or not required else "FAIL")
+        if outage:
+            detail += " (upstream outage tolerated; not a change in the endpoint's contract)"
         print(f'{status} | {item["name"]} | {detail}')
         if required:
             required_passes += int(ok)
-            required_failures += int(not ok)
+            required_failures += int(not ok and not outage)
+            optional_failures += int(outage)
         else:
             optional_passes += int(ok)
             optional_failures += int(not ok)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import sys
 import re
 import json
 import html
@@ -361,6 +362,8 @@ if __name__ == "__main__":
         pool = ModelPool()
         # Leave time for the seeding step (evidence, research import); the rest stays queued.
         deadline = time.time() + float(os.environ.get("INGEST_MINUTES", "20")) * 60
+        processed = 0
+        budget_stop = None
         try:
             for f in files:
                 if time.time() > deadline:
@@ -369,7 +372,12 @@ if __name__ == "__main__":
                 analyze_and_route(pool, os.path.join(QUEUE_DIR, f))
                 # Commit each finished page, so a cancelled job loses at most one.
                 run_git_commit()
+                processed += 1
         except QuotaExhausted as e:
             print(f"Stopping early, remaining files stay queued: {e}")
+            budget_stop = e
         print(f"Quota used today: {pool.summary()}")
         run_git_commit()
+        if budget_stop is not None and processed == 0:
+            # Nothing could be classified: fail the step so the run is not green.
+            sys.exit(f"BUDGET_EXHAUSTED: {len(files)} queued files, none processed: {budget_stop}")

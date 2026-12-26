@@ -640,6 +640,10 @@ def run(max_calls, minutes, commit=False, failures=None):
                 print(f"[entity] {ent['file']} ({model})")
         except QuotaExhausted as e:
             print(f"Out of quota: {e}")
+            if done == 0 and kind in ("draft", "entity", "outline", "deepen", "overview"):
+                # Work was waiting and not one call could be made: the run did nothing. Fail it
+                # (a green run that drafts nothing hid this from 2026-11-18 to 2026-12-26).
+                failures.append({"stage": kind, "error": f"BUDGET_EXHAUSTED: no model had budget for role work; {e}"})
             break
         except Exception as e:
             # Never mark a failed required step as complete. Save partial progress and

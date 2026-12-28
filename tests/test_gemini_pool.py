@@ -511,3 +511,48 @@ def test_one_openrouter_models_daily_429_parks_only_that_model(make_pool):
     assert "OpenRouter Large" in p.state["parked"] and "OpenRouter Medium" not in p.state["parked"]
     assert rec["count"] == 1  # the provider-wide count is not pushed to its cap
     assert p._try_model("OpenRouter Medium", "verify", "x", False, str)[0] == "ok"
+
+
+# 2026-12-28 (code repo fix after pipeline runs 52093933888 and 52286383104): the free list still offered
+# nemotron-3-ultra while its endpoint answered 404, so OpenRouter Large was parked, Medium had no match, and
+# classify had no model: all queued files stayed unprocessed and the run failed.
+def test_a_404_moves_a_fixed_pick_entry_to_its_next_preferred_free_model(make_pool):
+    models = {"OpenRouter Large": {"provider": "openrouter", "api_id": "nvidia/nemotron-3-ultra:free",
+                                   "pick": ["nemotron-3-ultra", "deepseek", "glm"]}}
+    p = make_pool(models, {"classify": ["OpenRouter Large"]}, or_keys=[("OPENROUTER_API_KEY", "k")])
+    p.state = {"day": "d", "used": {}, "parked": {}}
+    p.save = lambda: None
+    p.or_free, p.or_refused = ["nvidia/nemotron-3-ultra:free", "z-ai/glm-5.3:free"], set()
+    used = []
+
+    def call(m, prompt):
+        used.append(m["api_id"])
+        if "nemotron" in m["api_id"]:
+            raise Exception('404 {"error":{"message":"Provider returned error","code":404}}')
+        return '{"ok": 1}', [], 10
+    p._call_openrouter = call
+    assert p._generate("classify", "x", gp._parse_json, False, None, None)[1] == "OpenRouter Large"
+    assert used == ["nvidia/nemotron-3-ultra:free", "z-ai/glm-5.3:free"]
+    assert not p.state["parked"]
+
+
+def test_a_single_404_only_rests_the_model_for_the_run_and_the_second_parks_it(make_pool):
+    models = {"OpenRouter Large": {"provider": "openrouter", "api_id": "only/model:free", "pick": ["only"]}}
+    p = make_pool(models, {"classify": ["OpenRouter Large"]}, or_keys=[("OPENROUTER_API_KEY", "k")])
+    p.state = {"day": "d", "used": {}, "parked": {}}
+    p.save = lambda: None
+    p.or_free, p.or_refused = ["only/model:free"], set()
+
+    def call(m, prompt):
+        raise Exception("404 Not Found")
+    p._call_openrouter = call
+    assert p._try_model("OpenRouter Large", "classify", "x", False, str) is None
+    assert "OpenRouter Large" in p.unavailable and not p.state["parked"]
+    p.unavailable.clear(); p.or_refused.clear()  # the next hourly run
+    assert p._try_model("OpenRouter Large", "classify", "x", False, str) is None
+    assert "OpenRouter Large" in p.state["parked"]
+
+
+def test_real_config_classify_has_a_second_openrouter_fallback():
+    cfg = json.load(open(os.path.join(os.path.dirname(__file__), "..", "scripts", "models.json"), encoding="utf-8"))
+    assert "OpenRouter Lightning" in cfg["routing"]["classify"]

@@ -15,6 +15,7 @@ and they share one provider-wide daily limit.
 """
 import os
 import re
+import base64
 import json
 import time
 import threading
@@ -541,7 +542,7 @@ class ModelPool:
     def _generate(self, role, prompt, parse, search, only, media):
         keys = [k for k in self.routing.get(role, [])
                 if (only is None or k in only) and self.cooldown.get(k, 0) < time.time()
-                and not (media and (self._provider(k) != "google" or k in self.no_media))]
+                and not (media and (self._provider(k) not in ("google", "gateway") or k in self.no_media))]
         for cycle in range(IDLE_CYCLES):
             for key in keys:
                 result = self._try_model(key, role, prompt, search, parse, media)
@@ -605,7 +606,7 @@ class ModelPool:
         text = data["choices"][0]["message"].get("content") or ""
         return text, [], (data.get("usage") or {}).get("total_tokens")
 
-    def _call_gateway(self, m, prompt):
+    def _call_gateway(self, m, prompt, media=None):
         """One llm.generate call through the AI gateway. The entry names a task and needs, never a
         model unless it pins "models"; the models that answered are kept in m["api_id"]. The
         gateway's own pace (headers, busy list, Retry-After) steers the next call."""
@@ -626,7 +627,12 @@ class ModelPool:
         busy = [name for name, until in live["busy"].items() if until > time.time()]
         if busy:
             options["exclude"] = busy  # rest exactly the models the gateway named, use the others
-        body = json.dumps({"capability": "llm.generate", "input": {"prompt": prompt},
+        payload = {"prompt": prompt}
+        if media:  # a URL string is a video, a (bytes, mime) tuple is an image
+            payload["media"] = [{"type": "video", "url": x} if isinstance(x, str) else
+                                {"type": "image", "data": base64.b64encode(x[0]).decode(), "mimeType": x[1]}
+                                for x in media]
+        body = json.dumps({"capability": "llm.generate", "input": payload,
                            "options": options}).encode()
         req = urllib.request.Request(f"{GATEWAY_URL}/v1/run", data=body, headers={
             "Authorization": f"Bearer {self.gateway_token}", "Content-Type": "application/json",
@@ -694,7 +700,7 @@ class ModelPool:
                 if self._provider(key) == "openrouter":
                     text, sources, tokens = self._call_openrouter(m, prompt)
                 elif self._provider(key) == "gateway":
-                    text, sources, tokens = self._call_gateway(m, prompt)
+                    text, sources, tokens = self._call_gateway(m, prompt, media)
                 else:
                     text, sources, tokens = self._call_google(m, prompt, search, parse is _parse_json, media)
                 with self.lock:
@@ -734,7 +740,7 @@ class ModelPool:
                     transient += 1
                     if transient < max_transient:
                         time.sleep(15 * transient)
-                elif media and re.search(r"modalit|image input|does not support (image|video)", msg, re.I):
+                elif media and re.search(r"modalit|image input|does not support (image|video)|gateway \w*media", msg, re.I):
                     # This model can't see images/video; another in the routing may.
                     print(f"  [pool] {key} cannot take this media; skipping it for media this run")
                     self.no_media.add(key)

@@ -556,3 +556,80 @@ def test_a_single_404_only_rests_the_model_for_the_run_and_the_second_parks_it(m
 def test_real_config_classify_has_a_second_openrouter_fallback():
     cfg = json.load(open(os.path.join(os.path.dirname(__file__), "..", "scripts", "models.json"), encoding="utf-8"))
     assert "OpenRouter Lightning" in cfg["routing"]["classify"]
+
+
+# 2026-12-29: GEMINI_API_KEY is blank, so video goes through the gateway's free Gemini. PR: gateway-video-route.
+GWV = {"Gateway Video": {"provider": "gateway", "task": "general", "needs": {}, "api_id": ""}}
+FREE = {"modelId": "gemini-3.6-flash", "billing": "free", "costUsd": 0}
+
+
+def test_real_config_routes_video_through_the_gateway_first():
+    cfg = json.load(open(os.path.join(os.path.dirname(__file__), "..", "scripts", "models.json"), encoding="utf-8"))
+    assert cfg["routing"]["video"][0] == "Gateway Video"
+    assert any(m["display"] == "Gateway Video" and m["provider"] == "gateway" for m in cfg["models"])
+
+
+def test_media_calls_keep_gateway_entries_and_drop_openrouter(make_pool, monkeypatch):
+    p = make_pool({**GWV, "OR": {"provider": "openrouter", "rpm": 1, "tpm": 1, "rpd": 1}},
+                  {"video": ["Gateway Video", "OR"]})
+    p.gateway_token = "agw_test"
+    p.state = {"day": "d", "used": {}, "parked": {}}
+    seen = []
+    monkeypatch.setattr(p, "_try_model", lambda key, *a: seen.append(key))
+    monkeypatch.setattr(gp.time, "sleep", lambda s: None)
+    try:
+        p._generate("video", "x", str, False, None, ["https://youtu.be/a"])
+    except gp.QuotaExhausted:
+        pass
+    assert seen and set(seen) == {"Gateway Video"}
+
+
+def test_gateway_sends_video_urls_and_photos_as_media(make_pool, monkeypatch):
+    p = make_pool(GWV, {"video": ["Gateway Video"]})
+    p.gateway_token = "agw_test"
+    sent = []
+    monkeypatch.setattr(gp.urllib.request, "urlopen",
+                        lambda req, timeout=None: sent.append(req) or FakeResponse({"output": {"text": "OK"}, "usage": FREE}))
+    media = ["https://www.youtube.com/watch?v=jNQXAC9IVRw", (b"\x01\x02", "image/png")]
+    assert p._generate("video", "Watch", str, False, None, media)[0] == "OK"
+    body = json.loads(sent[0].data)
+    assert body["input"] == {"prompt": "Watch", "media": [
+        {"type": "video", "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw"},
+        {"type": "image", "data": "AQI=", "mimeType": "image/png"}]}
+    assert body["options"] == {"task": "general", "needs": {}}
+    assert p.models["Gateway Video"]["api_id"] == "gemini-3.6-flash"
+
+
+def test_gateway_without_media_sends_no_media_key(make_pool, monkeypatch):
+    p = make_pool(GWV, {"video": ["Gateway Video"]})
+    p.gateway_token = "agw_test"
+    sent = []
+    monkeypatch.setattr(gp.urllib.request, "urlopen",
+                        lambda req, timeout=None: sent.append(req) or FakeResponse({"output": {"text": "OK"}, "usage": FREE}))
+    p._generate("video", "Hi", str, False, None, None)
+    assert json.loads(sent[0].data)["input"] == {"prompt": "Hi"}
+
+
+def test_paid_gateway_answer_with_media_is_still_refused(make_pool, monkeypatch):
+    import pytest
+    paid = {"modelId": "g-paid", "billing": "paid", "costUsd": 0.01}
+    monkeypatch.setattr(gp.urllib.request, "urlopen",
+                        lambda req, timeout=None: FakeResponse({"output": {"text": "x"}, "usage": paid}))
+    p = make_pool(GWV, {"video": ["Gateway Video"]})
+    p.gateway_token = "agw_test"
+    with pytest.raises(gp.RequestRejected):
+        p._generate("video", "Watch", str, False, None, ["https://youtu.be/a"])
+
+
+def test_gateway_media_rejection_lands_in_no_media(make_pool, monkeypatch):
+    import urllib.error
+    body = io.BytesIO(json.dumps({"error": {"code": "unsupported_media", "message": "model does not support video"}}).encode())
+    err = urllib.error.HTTPError(gp.GATEWAY_URL, 400, "Bad Request", {}, body)
+
+    def boom(req, timeout=None):
+        raise err
+    monkeypatch.setattr(gp.urllib.request, "urlopen", boom)
+    p = make_pool(GWV, {"video": ["Gateway Video"]})
+    p.gateway_token = "agw_test"
+    assert p._try_model("Gateway Video", "video", "x", False, str, ["https://youtu.be/a"]) is None
+    assert "Gateway Video" in p.no_media

@@ -100,3 +100,32 @@ def test_classification_failure_keeps_source_queued(tmp_path, monkeypatch):
 
     assert queue_file.exists()
     assert not (unverified_dir / queue_file.name).exists()
+
+
+# 2026-12-29 (run 52506220600): with no Gemini key the first YouTube post raised QuotaExhausted for the
+# 'video' role and ended the run, leaving 44 other queued posts unread.
+def test_a_video_only_post_is_skipped_and_the_run_goes_on(monkeypatch):
+    seen = []
+
+    def analyze(pool, path):
+        seen.append(path)
+        if path.endswith("video.md"):
+            raise ingestion.QuotaExhausted("No budget left for role 'video'. nothing used yet")
+
+    class Pool:
+        def summary(self):
+            return ""
+    monkeypatch.setattr(ingestion, "analyze_and_route", analyze)
+    monkeypatch.setattr(ingestion, "run_git_commit", lambda: None)
+    done, skipped, stop = ingestion.process_queue(Pool(), ["video.md", "a.md", "b.md"], 10 ** 12)
+    assert (done, skipped, stop) == (2, 1, None)
+    assert [p.rsplit("/", 1)[-1] for p in seen] == ["video.md", "a.md", "b.md"]
+
+
+def test_another_roles_budget_still_stops_the_run(monkeypatch):
+    def analyze(pool, path):
+        raise ingestion.QuotaExhausted("No budget left for role 'classify'. nothing used yet")
+    monkeypatch.setattr(ingestion, "analyze_and_route", analyze)
+    monkeypatch.setattr(ingestion, "run_git_commit", lambda: None)
+    done, skipped, stop = ingestion.process_queue(object(), ["a.md", "b.md"], 10 ** 12)
+    assert (done, skipped) == (0, 0) and "classify" in str(stop)

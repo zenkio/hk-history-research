@@ -107,6 +107,11 @@ Respond with ONLY this JSON:
   "years": ["1979"]}}"""
 
 
+def is_video_budget_stop(exc):
+    """True when a QuotaExhausted came from the 'video' role (the pool words it "No budget left for role 'video'")."""
+    return "role 'video'" in str(exc)
+
+
 def summarize_videos(pool, video_ids, title):
     """Summaries of the YouTube videos a post links to (posts that are only a blurb plus a video
     would otherwise publish almost nothing). Subtitles first; the AI watches the video only to
@@ -348,6 +353,35 @@ def run_git_commit():
         raise RuntimeError("Git operation failed; ingestion changes may not have been persisted") from e
 
 
+def process_queue(pool, files, deadline):
+    """Classify the queued files. Returns (processed, video_skipped, budget_stop).
+    A post that needs a video model with no budget stays queued and the run goes on (2026-12-29:
+    with no Gemini key the first video post ended the run with 44 other posts unread);
+    any other exhausted budget stops the run."""
+    processed = video_skipped = 0
+    budget_stop = None
+    try:
+        for f in files:
+            if time.time() > deadline:
+                print("Time budget used; remaining files stay queued for the next run.")
+                break
+            try:
+                analyze_and_route(pool, os.path.join(QUEUE_DIR, f))
+            except QuotaExhausted as e:
+                if not is_video_budget_stop(e):
+                    raise
+                video_skipped += 1
+                print(f"Skipping {f} for now (needs a video model; it stays queued): {e}")
+                continue
+            # Commit each finished page, so a cancelled job loses at most one.
+            run_git_commit()
+            processed += 1
+    except QuotaExhausted as e:
+        print(f"Stopping early, remaining files stay queued: {e}")
+        budget_stop = e
+    return processed, video_skipped, budget_stop
+
+
 if __name__ == "__main__":
     setup_dirs()
     files = [
@@ -362,22 +396,11 @@ if __name__ == "__main__":
         pool = ModelPool()
         # Leave time for the seeding step (evidence, research import); the rest stays queued.
         deadline = time.time() + float(os.environ.get("INGEST_MINUTES", "20")) * 60
-        processed = 0
-        budget_stop = None
-        try:
-            for f in files:
-                if time.time() > deadline:
-                    print("Time budget used; remaining files stay queued for the next run.")
-                    break
-                analyze_and_route(pool, os.path.join(QUEUE_DIR, f))
-                # Commit each finished page, so a cancelled job loses at most one.
-                run_git_commit()
-                processed += 1
-        except QuotaExhausted as e:
-            print(f"Stopping early, remaining files stay queued: {e}")
-            budget_stop = e
+        processed, video_skipped, budget_stop = process_queue(pool, files, deadline)
         print(f"Quota used today: {pool.summary()}")
         run_git_commit()
+        if budget_stop is None and processed == 0 and video_skipped == len(files):
+            budget_stop = f"all {video_skipped} queued posts need a video model and none has budget"
         if budget_stop is not None and processed == 0:
             # Nothing could be classified: fail the step so the run is not green.
             sys.exit(f"BUDGET_EXHAUSTED: {len(files)} queued files, none processed: {budget_stop}")

@@ -354,10 +354,11 @@ class ModelPool:
             return ids
         return sorted(ids, key=lambda i: "preview" in i.lower())
 
-    def _repick_openrouter(self, m, msg):
-        """For an entry ending its picks with "*": move to the next free model after a refusal."""
+    def _repick_openrouter(self, m, msg, any_pick=False):
+        """For an entry ending its picks with "*": move to the next free model after a refusal.
+        With any_pick (a 404), an entry with fixed preferences moves to its next preferred free model."""
         if "*" not in m.get("pick", []):
-            return False
+            return any_pick and self._repick_by_preference(m, msg)
         self.or_refused.add(m["api_id"])
         taken = {e.get("api_id") for e in self.models.values() if e.get("provider") == "openrouter"}
         avoid = [a.lower() for a in m.get("avoid", [])]
@@ -366,6 +367,21 @@ class ModelPool:
         if not nxt:
             return False
         print(f"  [pool] {m['display']}: {m['api_id']} refused ({msg[:80]}); trying {nxt}")
+        m["api_id"] = nxt
+        return True
+
+    def _repick_by_preference(self, m, msg):
+        """2026-12-28: the free list kept offering nemotron-3-ultra while its endpoint answered 404 (runs
+        52093933888, 52286383104), so every classify model was gone. Move to the next preferred free model."""
+        self.or_refused.add(m["api_id"])
+        taken = {e.get("api_id") for e in self.models.values() if e.get("provider") == "openrouter"}
+        usable = [i for i in getattr(self, "or_free", []) if i not in taken and i not in self.or_refused]
+        avoid = [a.lower() for a in m.get("avoid", [])]
+        nxt = next((i for pref in m.get("pick", []) for i in self._wildcard_order(usable, pref)
+                    if pref.lower() in i.lower() and not any(a in i.lower() for a in avoid)), None)
+        if not nxt:
+            return False
+        print(f"  [pool] {m['display']}: {m['api_id']} answered 404 ({msg[:80]}); trying {nxt}")
         m["api_id"] = nxt
         return True
 
@@ -750,6 +766,20 @@ class ModelPool:
                         continue
                     raise RequestRejected(msg[:300])
                 elif "404" in msg or "NOT_FOUND" in msg or "not supported" in msg.lower():
+                    if self._provider(key) == "openrouter":
+                        if self._repick_openrouter(m, msg, any_pick=True):
+                            continue
+                        # One 404 can be an upstream blip: rest the model for this run and park it for
+                        # the day only on the second 404 that day (the count is kept in the state file).
+                        with self.lock:
+                            nf = self.state.setdefault("not_found", {})
+                            nf[key] = nf.get(key, 0) + 1
+                            n = nf[key]
+                            self.save()
+                        if n < 2:
+                            print(f"  [pool] {key} answered 404 once ({msg[:80]}); the next model takes over")
+                            self.unavailable.add(key)
+                            return None
                     self._park(key, f"unavailable as {m['api_id']}: {msg[:160]}")
                     return None
                 else:

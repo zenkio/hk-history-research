@@ -633,3 +633,61 @@ def test_gateway_media_rejection_lands_in_no_media(make_pool, monkeypatch):
     p.gateway_token = "agw_test"
     assert p._try_model("Gateway Video", "video", "x", False, str, ["https://youtu.be/a"]) is None
     assert "Gateway Video" in p.no_media
+
+
+# 2026-12-30: gateway default maxOutputTokens 2048 truncated the video JSON and 18 calls were spent on retries
+# and 60/120/180s idle waits (run 52733977249). PR: gateway-video-json-fix.
+def test_gateway_json_calls_ask_for_json_format_and_8192_tokens(make_pool, monkeypatch):
+    p = make_pool(GWV, {"video": ["Gateway Video"]})
+    p.gateway_token = "agw_test"
+    sent = []
+    monkeypatch.setattr(gp.urllib.request, "urlopen",
+                        lambda req, timeout=None: sent.append(req) or FakeResponse({"output": {"text": '{"a": 1}'}, "usage": FREE}))
+    assert p.generate_json("video", "Watch", media=["https://youtu.be/a"])[0] == {"a": 1}
+    assert json.loads(sent[0].data)["options"] == {"task": "general", "needs": {},
+                                                   "format": "json", "maxOutputTokens": 8192}
+
+
+def test_gateway_text_calls_send_no_format_or_token_cap(make_pool, monkeypatch):
+    p = make_pool(GWV, {"video": ["Gateway Video"]})
+    p.gateway_token = "agw_test"
+    sent = []
+    monkeypatch.setattr(gp.urllib.request, "urlopen",
+                        lambda req, timeout=None: sent.append(req) or FakeResponse({"output": {"text": "OK"}, "usage": FREE}))
+    p._generate("video", "Hi", str, False, None, None)
+    options = json.loads(sent[0].data)["options"]
+    assert "format" not in options and "maxOutputTokens" not in options
+
+
+def test_gateway_json_output_is_preferred_over_text(make_pool, monkeypatch):
+    p = make_pool(GWV, {"video": ["Gateway Video"]})
+    p.gateway_token = "agw_test"
+    reply = {"output": {"text": '{"cut off": ', "json": {"events": [1, 2]}}, "usage": FREE}
+    monkeypatch.setattr(gp.urllib.request, "urlopen", lambda req, timeout=None: FakeResponse(reply))
+    assert p.generate_json("video", "Watch", media=["https://youtu.be/a"])[0] == {"events": [1, 2]}
+
+
+def test_video_bad_json_is_tried_once_with_no_idle_wait(make_pool, monkeypatch):
+    import pytest
+    p = make_pool(GWV, {"video": ["Gateway Video"]})
+    p.gateway_token = "agw_test"
+    p.state = {"day": "d", "used": {}, "parked": {}}  # QuotaExhausted's summary() reads it
+    calls, slept = [], []
+    monkeypatch.setattr(gp.urllib.request, "urlopen",
+                        lambda req, timeout=None: calls.append(req) or FakeResponse({"output": {"text": '{"truncated": '}, "usage": FREE}))
+    monkeypatch.setattr(gp.time, "sleep", slept.append)
+    with pytest.raises(gp.QuotaExhausted):
+        p.generate_json("video", "Watch", media=["https://youtu.be/a"])
+    assert len(calls) == 1
+    assert not [s for s in slept if s >= 60]
+
+
+def test_text_bad_json_still_retries_three_times(make_pool, monkeypatch):
+    p = make_pool(GWV, {"video": ["Gateway Video"]})
+    p.gateway_token = "agw_test"
+    calls = []
+    monkeypatch.setattr(gp.urllib.request, "urlopen",
+                        lambda req, timeout=None: calls.append(req) or FakeResponse({"output": {"text": "nope"}, "usage": FREE}))
+    monkeypatch.setattr(gp.time, "sleep", lambda s: None)
+    assert p._try_model("Gateway Video", "video", "x", False, gp._parse_json, None) is None
+    assert len(calls) == 3

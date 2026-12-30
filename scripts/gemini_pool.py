@@ -50,6 +50,7 @@ IMAGE_TOKEN_ESTIMATE = 1_500
 TRANSIENT_TRIES = 4      # per request on large-quota models, for 503/500/timeouts
 SCARCE_RPD = 50          # models this small move on after one overload error: Google still bills it
 IDLE_CYCLES = 3
+GATEWAY_JSON_MAX_TOKENS = 8192
 COOLDOWN_SECONDS = 600   # skip a model this long after it exhausts its overload retries
 # OpenRouter's free models are rate-limited upstream, often for many minutes: waiting 60 s and
 # retrying cost run 15 ~38 minutes of the research worker. Rest the model and let the next one
@@ -543,13 +544,15 @@ class ModelPool:
         keys = [k for k in self.routing.get(role, [])
                 if (only is None or k in only) and self.cooldown.get(k, 0) < time.time()
                 and not (media and (self._provider(k) not in ("google", "gateway") or k in self.no_media))]
-        for cycle in range(IDLE_CYCLES):
+        # Media calls (video/photos) are long and costly: one pass, no 60/120/180s idle waits.
+        cycles = 1 if media else IDLE_CYCLES
+        for cycle in range(cycles):
             for key in keys:
                 result = self._try_model(key, role, prompt, search, parse, media)
                 if result is not None:
                     return result
-            if sum(self.remaining(k, role) for k in keys) == 0:
-                break
+            if cycle == cycles - 1 or sum(self.remaining(k, role) for k in keys) == 0:
+                break  # no further pass follows, so do not idle-wait for one
             wait = 60 * (cycle + 1)
             print(f"  [pool] all '{role}' models busy, waiting {wait}s before another pass")
             time.sleep(wait)
@@ -606,7 +609,7 @@ class ModelPool:
         text = data["choices"][0]["message"].get("content") or ""
         return text, [], (data.get("usage") or {}).get("total_tokens")
 
-    def _call_gateway(self, m, prompt, media=None):
+    def _call_gateway(self, m, prompt, media=None, want_json=False):
         """One llm.generate call through the AI gateway. The entry names a task and needs, never a
         model unless it pins "models"; the models that answered are kept in m["api_id"]. The
         gateway's own pace (headers, busy list, Retry-After) steers the next call."""
@@ -622,6 +625,9 @@ class ModelPool:
             print(f"  [pool] {key}: gateway has nothing free for {int(free_at - now)}s; waiting")
             time.sleep(free_at - now)
         options = {"task": m.get("task", "general"), "needs": m.get("needs", {})}
+        if want_json:  # the gateway's default 2048 output tokens truncates long JSON
+            options["format"] = "json"
+            options["maxOutputTokens"] = GATEWAY_JSON_MAX_TOKENS
         if m.get("models"):
             options["models"] = m["models"]
         busy = [name for name, until in live["busy"].items() if until > time.time()]
@@ -681,7 +687,9 @@ class ModelPool:
             if served and served not in seen:
                 m["api_id"] = ", ".join(seen + [served])
         tokens = usage.get("tokens") or {}
-        return (data.get("output") or {}).get("text") or "", [], \
+        output = data.get("output") or {}
+        text = json.dumps(output["json"]) if want_json and output.get("json") is not None else output.get("text") or ""
+        return text, [], \
             (tokens.get("input") or 0) + (tokens.get("output") or 0) or None
 
     def _try_model(self, key, role, prompt, search, parse, media=None):
@@ -692,7 +700,7 @@ class ModelPool:
         # AI Studio counts 503 "high demand" failures against RPD, so a 20-per-day
         # model must not spend its budget retrying an overload.
         max_transient = 1 if m["rpd"] <= SCARCE_RPD else TRANSIENT_TRIES
-        while self.remaining(key, role) > 0 and bad_json < 3 and transient < max_transient:
+        while self.remaining(key, role) > 0 and bad_json < (1 if media else 3) and transient < max_transient:
             self._pace(key, prompt, extra=sum(VIDEO_TOKEN_ESTIMATE if isinstance(x, str) else IMAGE_TOKEN_ESTIMATE
                                               for x in media or []))
             self._count(key)
@@ -700,7 +708,7 @@ class ModelPool:
                 if self._provider(key) == "openrouter":
                     text, sources, tokens = self._call_openrouter(m, prompt)
                 elif self._provider(key) == "gateway":
-                    text, sources, tokens = self._call_gateway(m, prompt, media)
+                    text, sources, tokens = self._call_gateway(m, prompt, media, parse is _parse_json)
                 else:
                     text, sources, tokens = self._call_google(m, prompt, search, parse is _parse_json, media)
                 with self.lock:

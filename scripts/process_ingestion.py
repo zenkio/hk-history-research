@@ -112,53 +112,156 @@ def is_video_budget_stop(exc):
     return "role 'video'" in str(exc)
 
 
-def summarize_videos(pool, video_ids, title):
-    """Summaries of the YouTube videos a post links to (posts that are only a blurb plus a video
-    would otherwise publish almost nothing). Subtitles first; the AI watches the video only to
-    add what the subtitles miss, or when there are none (see videos.py)."""
+class VideoProcessingFailed(Exception):
+    """A video summary endpoint returned an unusable shape/content."""
+
+
+class VideoUnavailable(Exception):
+    """Final video failure; post stays queued. outcome: video_processing_failed|video_quarantined."""
+    def __init__(self, vid, outcome, cause=None):
+        super().__init__(f"video {vid}: {outcome}")
+        self.vid, self.outcome, self.cause = vid, outcome, cause
+
+
+class VideoQuotaBlocked(Exception):
+    def __init__(self, vid):
+        super().__init__(f"video {vid}: video_quota_blocked")
+        self.vid = vid
+
+
+class ClassificationFailed(RuntimeError):
+    pass
+
+
+class SlugCollision(Exception):
+    pass
+
+
+class StateReadFailed(Exception):
+    """Existing videos state unreadable/malformed: fail closed, never reset attempts."""
+
+
+def _validate_video_summary(data, stats=None):
+    """Dict with non-empty str summary; singleton [dict] unwrapped only here."""
+    if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+        data = data[0]
+        if not (isinstance(data.get("summary"), str) and data["summary"].strip()):
+            raise VideoProcessingFailed("unwrapped video summary missing summary")
+        print("WARNING: video summary returned singleton list; unwrapped")
+        if stats is not None:
+            stats["shape_unwrapped"] = stats.get("shape_unwrapped", 0) + 1
+        data = dict(data, _shape_unwrapped=True)
+    if not isinstance(data, dict):
+        raise VideoProcessingFailed(f"video summary not a dict: {type(data).__name__}")
+    if not (isinstance(data.get("summary"), str) and data["summary"].strip()):
+        raise VideoProcessingFailed("video summary missing non-empty summary")
+    kp = data.get("key_points")
+    data = dict(data)
+    data["key_points"] = [k for k in kp if isinstance(k, dict)] if isinstance(kp, list) else []
+    return data
+
+
+def _validate_compare(cmp):
+    if not isinstance(cmp, dict):
+        raise VideoProcessingFailed("compare not a dict")
+    cmp = dict(cmp)
+    for key in ("visual_only", "corrections"):
+        v = cmp.get(key)
+        cmp[key] = [x for x in v if isinstance(x, dict)] if key == "visual_only" and isinstance(v, list) else (v if isinstance(v, list) else [])
+    return cmp
+
+
+def _validate_classify(analysis):
+    if not isinstance(analysis, dict):
+        raise ClassificationFailed(f"classify not a dict: {type(analysis).__name__}")
+    if not (isinstance(analysis.get("title"), str) and analysis["title"].strip()):
+        raise ClassificationFailed("classify missing title")
+    if not (isinstance(analysis.get("narrative"), str) and analysis["narrative"].strip()):
+        raise ClassificationFailed("classify missing narrative")
+    if analysis.get("category") not in ("Timeline", "Angles", "Unverified"):
+        raise ClassificationFailed(f"classify bad category: {analysis.get('category')!r}")
+    return analysis
+
+
+def _video_attempts(vid):
+    import state as _state
+    if not os.path.exists(_state.path("videos")):
+        return 0  # missing state: init empty is fine
+    try:
+        data = _state.load("videos")
+    except Exception as e:
+        raise StateReadFailed(f"videos state unreadable/malformed: {type(e).__name__}: {e}") from e
+    if not isinstance(data, dict):
+        raise StateReadFailed("videos state is not a JSON object")
+    rec = data.get(vid) or {}
+    if not isinstance(rec, dict):
+        raise StateReadFailed(f"videos state record for {vid} is not an object")
+    try:
+        return int(rec.get("attempts") or 0)
+    except (TypeError, ValueError) as e:
+        raise StateReadFailed(f"videos attempts for {vid} malformed") from e
+
+
+def summarize_videos(pool, video_ids, title, stats=None):
+    """Subtitles first; AI watches only to compare or as fallback. Final failure raises
+    VideoUnavailable/VideoQuotaBlocked so the post stays queued (never publish without video)."""
     out = []
     for vid in video_ids[:MAX_VIDEOS]:
         url = f"https://www.youtube.com/watch?v={vid}"
+        attempts = _video_attempts(vid)
+        if attempts >= 3:
+            yt.record(vid, outcome="video_quarantined", attempts=attempts,
+                      last_attempt=datetime.now().strftime("%Y-%m-%d"))
+            raise VideoUnavailable(vid, "video_quarantined")
         tr = yt.fetch_transcript(vid)
         data = None
+        model = None
+        last_error = None
         if tr.get("segments"):
             try:
-                data, model, _ = pool.generate_json("video_text", yt.TRANSCRIPT_PROMPT.format(
+                raw, model, _ = pool.generate_json("video_text", yt.TRANSCRIPT_PROMPT.format(
                     title=title, kind=tr["kind"], lang=tr["lang"], text=yt.transcript_text(tr["segments"])))
+                data = _validate_video_summary(raw, stats)
                 data.update(source="subtitles", subtitles=f"{tr['kind']}, {tr['lang']}")
                 print(f"  video {vid} summarised from its subtitles ({tr['kind']}, {tr['lang']}; {model})")
-            except Exception as e:
+            except Exception as e:  # incl. QuotaExhausted video_text: degrade to watched
                 print(f"  video {vid} subtitles could not be summarised: {str(e)[:120]}")
-                data = None
+                last_error, data = e, None
         if data and pool.total_remaining("video") > 0:
-            # Spare video quota: watch it anyway, to learn what the subtitles miss.
             try:
                 cmp, cmodel, _ = pool.generate_json("video", yt.COMPARE_PROMPT.format(
                     title=title, summary=data.get("summary", "")), media=[url])
-                if isinstance(cmp, dict):
-                    data.update(compare=cmp, compare_model=cmodel)
-                    print(f"  video {vid} also watched ({cmodel}): subtitles enough = {cmp.get('subtitles_enough')}")
-            except Exception as e:
+                cmp = _validate_compare(cmp)
+                data.update(compare=cmp, compare_model=cmodel)
+                print(f"  video {vid} also watched ({cmodel}): subtitles enough = {cmp.get('subtitles_enough')}")
+            except Exception as e:  # compare invalid/quota: lose comparison only, subtitle stands
                 print(f"  video {vid} could not be watched for comparison: {str(e)[:120]}")
         if not data:
             try:
-                data, model, _ = pool.generate_json("video", VIDEO_PROMPT.format(title=title), media=[url])
+                raw, model, _ = pool.generate_json("video", VIDEO_PROMPT.format(title=title), media=[url])
+                data = _validate_video_summary(raw, stats)
             except QuotaExhausted:
-                raise  # keep the post queued until video quota is back
+                yt.record(vid, outcome="video_quota_blocked", attempts=attempts,
+                          subtitles=None, subtitles_error=tr.get("error"), summarised=False)
+                raise VideoQuotaBlocked(vid)
             except Exception as e:
-                print(f"  video {vid} could not be summarised: {str(e)[:120]}")
-                yt.record(vid, subtitles=None, subtitles_error=tr.get("error"), summarised=False)
-                continue
+                yt.record(vid, outcome="video_processing_failed", attempts=attempts + 1,
+                          last_error=type(e).__name__,
+                          last_attempt=datetime.now().strftime("%Y-%m-%d"),
+                          subtitles=None, subtitles_error=tr.get("error"), summarised=False)
+                raise VideoUnavailable(vid, "video_processing_failed", e)
             data.update(source="watched")
             print(f"  video {vid} summarised by watching it ({model}; subtitles: {tr.get('error')})")
+        unwrapped = bool(data.pop("_shape_unwrapped", False))
         data.update(id=vid, url=url, model=model)
         cmp = data.get("compare") or {}
-        yt.record(vid, subtitles=data.get("subtitles"), subtitles_error=tr.get("error"), summarised=True,
+        yt.record(vid, outcome="video_ok", attempts=0,
+                  subtitles=data.get("subtitles"), subtitles_error=tr.get("error"), summarised=True,
+                  **({"shape_unwrapped": True} if unwrapped else {}),
                   **({"subtitles_enough": bool(cmp.get("subtitles_enough")),
                       "visual_only": len(cmp.get("visual_only") or [])} if cmp else {}))
         out.append(data)
     return out
-
 
 def seconds(stamp):
     parts = [int(p) for p in re.findall(r"\d+", str(stamp))][-3:]
@@ -183,13 +286,13 @@ def video_section(videos):
         if v.get("speaker"):
             lines += [f"**Presenter:** {v['speaker']}" + (f" · **Language:** {v['language']}" if v.get("language") else ""), ""]
         lines += [v.get("summary", "").strip(), ""]
-        points = [k for k in v.get("key_points", []) if k.get("point")]
+        points = [k for k in v.get("key_points", []) if isinstance(k, dict) and k.get("point")]
         if points:
             lines += ["### Key points", ""]
             lines += [f"- {_stamp_link(v['id'], k.get('time', ''))} {k['point']}" for k in points]
             lines.append("")
         cmp = v.get("compare") or {}
-        shown = [x for x in cmp.get("visual_only") or [] if x.get("what")]
+        shown = [x for x in cmp.get("visual_only") or [] if isinstance(x, dict) and x.get("what")]
         fixes = [c for c in cmp.get("corrections") or [] if c]
         if cmp:
             lines += ["### What the video shows beyond its words", "",
@@ -221,14 +324,33 @@ def dest_path(category, slug):
         d = ANGLES_DIR
     else:
         d = UNVERIFIED_DIR
-    path = os.path.join(d, base)
-    if os.path.exists(path):
-        h = str(abs(hash(slug + str(time.time()))))[:6]
-        path = os.path.join(d, f"{slug}_{h}.md")
-    return path
+    return os.path.join(d, base)
 
 
-def analyze_and_route(pool, filepath):
+def _normalise_url(u):
+    return (u or "").strip().rstrip("/").lower()
+
+
+def _existing_slug_path(slug):
+    for d in (TIMELINE_DIR, ANGLES_DIR, UNVERIFIED_DIR):
+        path = os.path.join(d, f"{slug}.md")
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def _page_source_url(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f.read(4000).splitlines():
+                if line.startswith("source_url:"):
+                    return line.split(":", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def analyze_and_route(pool, filepath, stats=None):
     with open(filepath, 'r', encoding='utf-8') as f:
         raw = f.read()
 
@@ -242,7 +364,7 @@ def analyze_and_route(pool, filepath):
     body = raw[body_start:].strip() if body_start != -1 else raw
 
     video_ids = [v for v in meta.get("videos", "").split(",") if v]
-    videos = summarize_videos(pool, video_ids, meta.get("title", "")) if video_ids else []
+    videos = summarize_videos(pool, video_ids, meta.get("title", ""), stats) if video_ids else []
     if videos:
         # Let the article be written from what the video says, not just the post's blurb.
         # Put it first so the 6,000-character input cap never cuts it off.
@@ -256,24 +378,30 @@ def analyze_and_route(pool, filepath):
             f"- {p.get('caption', '')}: {p.get('shows', '')} (date clues: {p.get('date_estimate', '')})" for p in photos)
 
     try:
-        analysis = call_gemini(pool, body, url, pub_date)
+        analysis = _validate_classify(call_gemini(pool, body, url, pub_date))
     except QuotaExhausted:
         raise  # leave the file queued for the next run
     except Exception as e:
-        # A transient classification failure is not a historical judgement. Keep the source
-        # in the ingestion queue so a later run can retry; never silently consume it as processed.
         print(f"LLM failed for {os.path.basename(filepath)}: {e}; leaving it queued for retry")
-        raise RuntimeError(f"Classification failed for {os.path.basename(filepath)}; source remains queued") from e
+        raise ClassificationFailed(
+            f"Classification failed for {os.path.basename(filepath)}; source remains queued") from e
 
     title = analysis.get("title", meta.get("title", "Untitled"))
     narrative = analysis.get("narrative", "")
     historical_date = normalize_date(analysis.get("historical_date", ""))
     year_tags = analysis.get("year_tags", [])
     topic_tags = analysis.get("tags", [])
-    all_tags = sorted(set(topic_tags + year_tags))
+    all_tags = sorted({str(t) for t in (topic_tags if isinstance(topic_tags, list) else []) + (year_tags if isinstance(year_tags, list) else [])})
     confidence = analysis.get("confidence", "low")
     category = analysis.get("category", "Unverified")
     slug = make_slug(title)
+    existing = _existing_slug_path(slug)
+    if existing:
+        if _normalise_url(_page_source_url(existing)) == _normalise_url(url) and url:
+            os.remove(filepath)
+            print(f"already published: {slug} ({url}); queue removed, no duplicate")
+            return "already_published"
+        raise SlugCollision(f"slug {slug} exists with different source_url; queued, no hash-suffix")
     output_path = dest_path(category, slug)
 
     tags_yaml = "[" + ", ".join(f'"{t}"' for t in all_tags) + "]"
@@ -302,7 +430,7 @@ def analyze_and_route(pool, filepath):
         narrative,
         "",
     ]
-    context = analysis.get("context", "").strip()
+    context = analysis.get("context", "").strip() if isinstance(analysis.get("context"), str) else ""
     if context:
         lines += ["## Historical context", "", "> [!note] General background (AI, not from the source)", "", context, ""]
     lines += video_section(videos)
@@ -322,6 +450,7 @@ def analyze_and_route(pool, filepath):
         if os.path.exists(old_path) and os.path.abspath(old_path) != os.path.abspath(output_path):
             os.remove(old_path)
     print(f"[{category}] {title[:60]} → {os.path.basename(output_path)}")
+    return "processed"
 
 
 def run_git_commit():
@@ -353,34 +482,78 @@ def run_git_commit():
         raise RuntimeError("Git operation failed; ingestion changes may not have been persisted") from e
 
 
-def process_queue(pool, files, deadline):
-    """Classify the queued files. Returns (processed, video_skipped, budget_stop).
-    A post that needs a video model with no budget stays queued and the run goes on (2026-12-29:
-    with no Gemini key the first video post ended the run with 44 other posts unread);
-    any other exhausted budget stops the run."""
-    processed = video_skipped = 0
+def process_queue(pool, files, deadline, stats=None):
+    """Classify queued files with per-file isolation. Returns compatible
+    (processed, video_quota_blocked, budget_stop); full counts in stats dict if given:
+    processed, video_quota_blocked, video_failed, video_quarantined, failed_skipped,
+    shape_unwrapped, remaining, quarantined_ids."""
+    if stats is None:
+        stats = {}
+    for k in ("processed", "processed_new", "already_published", "video_quota_blocked", "video_failed",
+              "video_quarantined", "failed_skipped", "shape_unwrapped", "remaining", "remaining_queue",
+              "not_started_budget", "not_started_deadline", "failed_queued", "state_read_failed"):
+        stats.setdefault(k, 0)
+    stats.setdefault("quarantined_ids", [])
     budget_stop = None
-    try:
-        for f in files:
-            if time.time() > deadline:
-                print("Time budget used; remaining files stay queued for the next run.")
-                break
-            try:
-                analyze_and_route(pool, os.path.join(QUEUE_DIR, f))
-            except QuotaExhausted as e:
-                if not is_video_budget_stop(e):
-                    raise
-                video_skipped += 1
+    for i, f in enumerate(files):
+        if time.time() > deadline:
+            print("Time budget used; remaining files stay queued for the next run.")
+            stats["remaining"] += len(files) - i
+            stats["not_started_deadline"] += len(files) - i
+            break
+        try:
+            result = analyze_and_route(pool, os.path.join(QUEUE_DIR, f), stats)
+        except StateReadFailed as e:
+            stats["state_read_failed"] += 1
+            stats["failed_queued"] += 1
+            print(f"Skipping {f} (state-read failure, fail closed, stays queued): {e}")
+            continue
+        except VideoQuotaBlocked as e:
+            stats["video_quota_blocked"] += 1
+            stats["failed_queued"] += 1
+            print(f"Skipping {f} (video quota; stays queued): {e}")
+            continue
+        except VideoUnavailable as e:
+            if e.outcome == "video_quarantined":
+                stats["video_quarantined"] += 1
+                stats["quarantined_ids"].append(e.vid)
+            else:
+                stats["video_failed"] += 1
+            stats["failed_queued"] += 1
+            print(f"Skipping {f} ({e.outcome}; stays queued): {e}")
+            continue
+        except QuotaExhausted as e:
+            if is_video_budget_stop(e):
+                stats["video_quota_blocked"] += 1
+                stats["failed_queued"] += 1
                 print(f"Skipping {f} for now (needs a video model; it stays queued): {e}")
                 continue
-            # Commit each finished page, so a cancelled job loses at most one.
-            run_git_commit()
-            processed += 1
-    except QuotaExhausted as e:
-        print(f"Stopping early, remaining files stay queued: {e}")
-        budget_stop = e
-    return processed, video_skipped, budget_stop
-
+            print(f"Stopping early, remaining files stay queued: {e}")
+            budget_stop = e
+            stats["remaining"] += len(files) - i
+            stats["not_started_budget"] += len(files) - i
+            break
+        except (ClassificationFailed, SlugCollision) as e:
+            stats["failed_skipped"] += 1
+            stats["failed_queued"] += 1
+            print(f"Skipping {f} (queued for retry): {e}")
+            continue
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as e:
+            stats["failed_skipped"] += 1
+            stats["failed_queued"] += 1
+            print(f"Skipping {f} (unexpected {type(e).__name__}: {e}; stays queued)")
+            continue
+        run_git_commit()  # failure propagates immediately, never swallowed
+        stats["processed"] += 1
+        if result == "already_published":
+            stats["already_published"] += 1
+        else:
+            stats["processed_new"] += 1
+    stats["remaining_queue"] = sum(
+        1 for f in files if os.path.exists(os.path.join(QUEUE_DIR, f)))
+    return stats["processed"], stats["video_quota_blocked"], budget_stop
 
 if __name__ == "__main__":
     setup_dirs()
@@ -396,11 +569,17 @@ if __name__ == "__main__":
         pool = ModelPool()
         # Leave time for the seeding step (evidence, research import); the rest stays queued.
         deadline = time.time() + float(os.environ.get("INGEST_MINUTES", "20")) * 60
-        processed, video_skipped, budget_stop = process_queue(pool, files, deadline)
+        stats = {}
+        processed, video_skipped, budget_stop = process_queue(pool, files, deadline, stats)
         print(f"Quota used today: {pool.summary()}")
         run_git_commit()
-        if budget_stop is None and processed == 0 and video_skipped == len(files):
-            budget_stop = f"all {video_skipped} queued posts need a video model and none has budget"
-        if budget_stop is not None and processed == 0:
-            # Nothing could be classified: fail the step so the run is not green.
-            sys.exit(f"BUDGET_EXHAUSTED: {len(files)} queued files, none processed: {budget_stop}")
+        counts = {k: stats.get(k, 0) for k in ("processed", "processed_new", "already_published",
+                  "video_quota_blocked", "video_failed", "video_quarantined", "failed_skipped",
+                  "shape_unwrapped", "remaining", "remaining_queue", "not_started_budget",
+                  "not_started_deadline", "failed_queued", "state_read_failed")}
+        print(f"Ingestion counts: {counts} quarantined_ids={stats.get('quarantined_ids', [])}")
+        failed = counts["video_failed"] + counts["video_quarantined"] + counts["failed_skipped"]
+        if processed == 0 and (budget_stop is not None or video_skipped or failed):
+            sys.exit(f"ALL_FAILED: {len(files)} queued files, none processed: {counts} {budget_stop or ''}")
+        if failed or video_skipped or budget_stop is not None:
+            print(f"PARTIAL_FAILURE: {counts}")  # partial success exits 0
